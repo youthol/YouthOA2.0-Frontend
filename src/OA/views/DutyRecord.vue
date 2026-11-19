@@ -6,11 +6,13 @@ import { less768 } from 'assets/js/screen'
 import { ref, reactive, onMounted } from 'vue'
 import { errorAlert, successAlert } from 'assets/js/message.js'
 import { departmentFilter, identityFilter } from 'assets/js/filter.js'
+import { todayKey } from 'assets/js/datetime.js'
 
 const tableRef = ref()
 
 let tableData = reactive([])
-let dateRange = ref('')
+const today = todayKey()
+let dateRange = ref([today, today])
 let loading = ref(false)
 
 const filterHandler = (value, row, column) => {

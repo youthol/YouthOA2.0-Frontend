@@ -4,10 +4,12 @@ import { errorAlert } from 'assets/js/message.js'
 import { formatScheduleLine as formatSlot } from 'assets/js/dutyFrame.js'
 import { getDepartments, getDutyStatusInRange, getSemesterDutyRange, listFrom, objectFrom } from 'assets/js/oaApi.js'
 import { dutyStatusGroup, dutyStatusGroupText } from 'assets/js/dutyStatus.js'
+import { todayKey } from 'assets/js/datetime.js'
 import dutyStatusDots from '../components/dutyStatusDots.vue'
 
 const personKeyword = ref('')
-const queryRange = ref([])
+const today = todayKey()
+const queryRange = ref([today, today])
 const department = ref('')
 const departments = ref([])
 const departmentLoading = ref(false)
