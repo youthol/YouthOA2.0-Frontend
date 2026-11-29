@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import * as echarts from 'echarts'
 import { http } from 'assets/js/http'
+import { errorAlert } from 'assets/js/message.js'
 
 let propData = defineProps({
   title: {
@@ -44,55 +45,51 @@ function getTodatDuty() {
   http
     .post('/GetTodayDuty/')
     .then((res) => {
-      let xData
-      let seriesData
-      let data = res.data
-      let tempData = []
-      for (let i = 0; i < data.length; i++) {
-        // console.log(data[i].start_time)
-        let item = {
-          sdut_id: data[i].sdut_id,
-          name: data[i].name,
-          department: data[i].department,
-          start_time: data[i].start_time,
-          end_time: data[i].end_time,
-          duty_state: data[i].duty_state,
-          total_time: data[i].total_time
+      const data = res.data
+      if (!Array.isArray(data)) {
+        throw new Error('值班排名数据无效')
+      }
+      const members = new Map()
+      for (const record of data) {
+        const sdutId = String(record?.sdut_id ?? '').trim()
+        const totalTime = Number(record?.total_time)
+        if (
+          !['string', 'number'].includes(typeof record?.sdut_id) ||
+          !sdutId ||
+          (typeof record.sdut_id === 'number' && !Number.isFinite(record.sdut_id)) ||
+          !['string', 'number'].includes(typeof record.total_time) ||
+          String(record.total_time).trim() === '' ||
+          !Number.isFinite(totalTime) ||
+          totalTime < 0
+        ) {
+          throw new Error('值班排名数据无效')
         }
-        tempData.push(item)
+        if (!members.has(sdutId)) {
+          members.set(sdutId, { sdut_id: sdutId, name: record.name, total_time: 0 })
+        }
+        const member = members.get(sdutId)
+        member.total_time += totalTime
+        if (!Number.isFinite(member.total_time)) {
+          throw new Error('值班排名数据无效')
+        }
       }
 
-      const idTotalTimeMap = {}
-
-      // 遍历原始数组，累加每个 id 的总时间
-      tempData.forEach((obj) => {
-        const { name, total_time } = obj
-        if (idTotalTimeMap[name]) {
-          // 如果已经存在该 id，则累加 total_time
-          idTotalTimeMap[name] += total_time
-        } else {
-          // 如果不存在该 id，则初始化为 total_time
-          idTotalTimeMap[name] = total_time
-        }
-      })
-
-      // 将累加结果转为新的数组
-      let merged = Object.keys(idTotalTimeMap).map((name) => ({
-        name: name, // 转为数字，如果 id 是字符串
-        total_time: idTotalTimeMap[name]
-      }))
-
-      merged.sort((a, b) => b.total_time - a.total_time)
-      merged = merged.slice(0, 10)
-
-      xData = merged.map((item) => item.name)
-      seriesData = merged.map((item) => (item.total_time / 3600).toFixed(2))
+      const nameCounts = new Map()
+      for (const member of members.values()) {
+        nameCounts.set(member.name, (nameCounts.get(member.name) || 0) + 1)
+      }
+      const ranking = [...members.values()]
+        .sort((first, second) => second.total_time - first.total_time)
+        .slice(0, 10)
+      const xData = ranking.map((member) =>
+        nameCounts.get(member.name) > 1 ? `${member.name}（${member.sdut_id}）` : member.name
+      )
+      const seriesData = ranking.map((member) => (member.total_time / 3600).toFixed(2))
 
       initChart(xData, seriesData)
-      // console.log(tableData)
     })
-    .catch(function (error) {
-      console.log(error)
+    .catch(function () {
+      errorAlert('获取值班排名失败，请稍后重试')
     })
 }
 onMounted(() => {

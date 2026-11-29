@@ -2,17 +2,9 @@
 import { less768 } from 'assets/js/screen'
 import { ref, onMounted } from 'vue'
 import { errorAlert, successAlert } from 'assets/js/message.js'
-import { WEEKDAY_SHORT } from 'assets/js/dutyFrame.js'
+import { WEEKDAY_SHORT, frameLabelWithTime } from 'assets/js/dutyFrame.js'
 import { getLeaveRecords, listFrom } from 'assets/js/oaApi.js'
 import { departmentFilter } from 'assets/js/filter.js'
-
-const FRAME_PERIOD = {
-  1: '一二节（8：00~9：40）',
-  2: '三四节（10：05~11：45）',
-  3: '五六节（14：00~15：40）',
-  4: '七八节（16：05~17：45）',
-  5: '九十节（19：00~20：40）'
-}
 
 const tableData = ref([])
 const dateRange = ref('')
@@ -87,7 +79,7 @@ function slotLabel(slot) {
   const weekday = WEEKDAY_SHORT[weekdayIndex] || ''
   return {
     date: `${Number(year)}/${Number(month)}/${Number(day)}（周${weekday}）`,
-    period: FRAME_PERIOD[Number(slot.frame)] || ''
+    period: frameLabelWithTime(slot.frame)
   }
 }
 
