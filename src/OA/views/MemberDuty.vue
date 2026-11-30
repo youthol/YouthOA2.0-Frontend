@@ -24,13 +24,16 @@ let nowDuty = reactive({
   timer: ''
 })
 
-const acceptanceLocation = { lat: 36.813, longt: 118.0 }
-
 function getLocation() {
-  if (!window.isSecureContext || !navigator.geolocation) {
-    return Promise.resolve({ ...acceptanceLocation })
-  }
   return new Promise((resolve, reject) => {
+    if (!window.isSecureContext || !navigator.geolocation) {
+      const error = new Error(
+        !window.isSecureContext ? '请通过 HTTPS 安全连接获取位置' : '当前浏览器不支持定位'
+      )
+      error.isLocation = true
+      reject(error)
+      return
+    }
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         resolve({ lat: pos.coords.latitude, longt: pos.coords.longitude })

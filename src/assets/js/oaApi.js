@@ -1,7 +1,7 @@
 import { http } from './http.js'
 import * as mock from './mockDuty.js'
 
-export const useMock = import.meta.env.VITE_USE_MOCK !== 'false'
+export const useMock = import.meta.env.VITE_USE_MOCK === 'true'
 
 function real(path, payload, method = 'post') {
   if (method === 'get') {
@@ -283,4 +283,3 @@ export function getSingleBorrowRecord(payload) {
 export function cancelRoomBorrow(payload) {
   return useMock ? mock.cancelRoomBorrow(payload) : real('/CancelRoomBorrow/', payload)
 }
-
