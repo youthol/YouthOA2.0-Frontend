@@ -16,6 +16,11 @@ let userStore = useUserStore()
 let applyDutyDrawer = ref(false)
 let exhibitDutyRecordDrawer = ref(false)
 let waiting_duty = false
+const currentRecordId = ref(null)
+const photoFallback = ref(null)
+const photoFile = ref(null)
+const photoAttempt = ref(null)
+const photoUploading = ref(false)
 
 let nowDuty = reactive({
   start_time: '',
@@ -36,14 +41,26 @@ function getLocation() {
     }
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        resolve({ lat: pos.coords.latitude, longt: pos.coords.longitude })
+        const accuracy = pos.coords.accuracy
+        if (!Number.isFinite(accuracy) || accuracy < 0) {
+          const error = new Error('无法获取有效定位精度，请重试')
+          error.isLocation = true
+          reject(error)
+          return
+        }
+        resolve({ lat: pos.coords.latitude, longt: pos.coords.longitude, accuracy })
       },
       (err) => {
-        const error = err instanceof Error ? err : new Error(err?.message || '获取位置失败，请允许浏览器获取位置')
+        const error =
+          err instanceof Error
+            ? err
+            : new Error(err?.message || '获取位置失败，请允许浏览器获取位置')
         error.isLocation = true
+        if (err?.code === 2) error.photoReason = 'location_unavailable'
+        if (err?.code === 3) error.photoReason = 'location_timeout'
         reject(error)
       },
-      { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
+      { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 }
     )
   })
 }
@@ -52,23 +69,185 @@ function releaseWaiting() {
   waiting_duty = false
 }
 
+function offerPhotoFallback(error, action, location = null) {
+  const reason =
+    error?.photoReason ||
+    (error?.response?.data?.error === 'LOCATION_INACCURATE' && location
+      ? 'location_inaccurate'
+      : null)
+  if (!reason) return
+  photoFallback.value = { action, reason, location }
+  photoFile.value = null
+  photoAttempt.value = null
+}
+
+function applyCheckIn(data) {
+  clearInterval(nowDuty.timer)
+  is_duty.value = true
+  currentRecordId.value = data.record_id || null
+  userStore.$patch({
+    is_login: true,
+    duty_start_time: data.start_time,
+    duty_state: data.duty_state
+  })
+  nowDuty.start_time = data.start_time
+  nowDuty.duty_state = data.duty_state
+  nowDuty.timer = setInterval(() => {
+    nowDuty.pass_time = getTime(nowDuty.start_time)
+  }, 1000)
+}
+
+function applyCheckOut() {
+  is_duty.value = false
+  currentRecordId.value = null
+  clearInterval(nowDuty.timer)
+  userStore.$patch({ duty_start_time: '', duty_state: '' })
+  nowDuty.start_time = ''
+  nowDuty.duty_state = '已签退'
+}
+
+function selectPhoto(event) {
+  if (photoUploading.value || photoAttempt.value) return
+  const file = event.target.files?.[0]
+  photoFile.value = null
+  if (!file) return
+  if (
+    !/\.(jpe?g|png)$/i.test(file.name) ||
+    (file.type && !['image/jpeg', 'image/png'].includes(file.type)) ||
+    !file.size ||
+    file.size > 10485760
+  ) {
+    event.target.value = ''
+    errorAlert('请选择不超过 10 MiB 的 JPG 或 PNG 照片')
+    return
+  }
+  photoFile.value = file
+}
+
+async function submitPhoto() {
+  if (waiting_duty || photoUploading.value || !photoFallback.value || !photoFile.value) return
+  photoUploading.value = true
+  try {
+    if (!photoAttempt.value) {
+      const { action, reason, location } = photoFallback.value
+      if (action === 'check_out' && !currentRecordId.value) {
+        throw new Error('缺少当前值班记录编号，请取消并刷新状态后重试')
+      }
+      const payload = { action, reason }
+      const memberId = userStore.sdut_id
+      if (location)
+        Object.assign(payload, {
+          latitude: location.lat,
+          longitude: location.longt,
+          accuracy: location.accuracy
+        })
+      if (action === 'check_out') payload.record_id = currentRecordId.value
+      const response = await http.post('/duty/photo-permit/', payload)
+      if (
+        response.data?.ok !== true ||
+        typeof response.data.data?.permit !== 'string' ||
+        response.data.data.action !== action
+      ) {
+        throw new Error('照片上传许可响应无效，请重试')
+      }
+      const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+        byte.toString(16).padStart(2, '0')
+      ).join('')
+      photoAttempt.value = {
+        action,
+        permit: response.data.data.permit,
+        key,
+        file: photoFile.value,
+        memberId
+      }
+    }
+    const attempt = photoAttempt.value
+    if (attempt.memberId !== userStore.sdut_id) throw new Error('账号已变化，请取消并刷新状态')
+    const form = new FormData()
+    form.append('permit', attempt.permit)
+    form.append('photo', attempt.file)
+    const endpoint = attempt.action === 'check_in' ? 'check-in' : 'check-out'
+    const response = await http.post(`/duty/${endpoint}/photo/`, form, {
+      headers: { 'Idempotency-Key': attempt.key }
+    })
+    const data = response.data?.data
+    if (
+      response.data?.ok !== true ||
+      data?.action !== attempt.action ||
+      !data.record_id ||
+      data.status !== (attempt.action === 'check_in' ? 'active' : 'finished') ||
+      (attempt.action === 'check_in' && !data.start_time)
+    ) {
+      throw new Error('上传结果尚未确认，请重试本次上传或取消并刷新状态')
+    }
+    if (attempt.action === 'check_in') applyCheckIn(data)
+    else applyCheckOut()
+    successAlert(attempt.action === 'check_in' ? '照片签到成功' : '照片签退成功')
+    photoFallback.value = null
+    photoFile.value = null
+    photoAttempt.value = null
+  } catch (error) {
+    const code = error?.response?.data?.error
+    const messages = {
+      INVALID_PHOTO_PERMIT: '上传许可已过期或无效，请再次点击上传申请新许可',
+      IMAGE_TOO_LARGE: '照片超过 10 MiB 或 2400 万像素限制，请重新选择',
+      INVALID_IMAGE: '照片无效：仅支持 JPG/PNG，最短边至少 320 像素',
+      PHOTO_FALLBACK_NOT_ALLOWED: '当前原因不允许照片兜底，请重新定位',
+      RECORD_MISMATCH: '值班记录已变化，请取消并刷新状态',
+      ALREADY_ON_DUTY: '已经签到，请取消并刷新状态',
+      NOT_ON_DUTY: '当前没有进行中的值班，请取消并刷新状态',
+      DUTY_PAUSED: '当前处于暂停值班状态，无法签到'
+    }
+    if (
+      error?.response?.status >= 400 &&
+      error.response.status < 500 &&
+      error.response.status !== 429
+    ) {
+      photoAttempt.value = null
+    }
+    errorAlert(
+      messages[code] ||
+        (photoAttempt.value && !error?.response
+          ? '上传结果未确认，请重试本次上传或取消并刷新状态'
+          : error?.response || !error?.message
+            ? '上传失败，请稍后重试'
+            : error.message)
+    )
+  } finally {
+    photoUploading.value = false
+  }
+}
+
+function cancelPhoto() {
+  if (photoUploading.value) return
+  waiting_duty = true
+  photoFallback.value = null
+  photoFile.value = null
+  photoAttempt.value = null
+  checkDuty().finally(releaseWaiting)
+}
+
 function startDuty() {
   if (userStore.duty_paused) {
     errorAlert('当前处于暂停值班状态，无法签到')
     return
   }
-  if (waiting_duty) return
+  if (waiting_duty || photoUploading.value) return
+  if (photoAttempt.value) return errorAlert('请先重试照片上传或取消并刷新状态')
+  photoFallback.value = null
   waiting_duty = true
   ElMessage('正在签到，请稍后')
-
+  let attemptedLocation = null
   getLocation()
-    .then((location) =>
-      http.post('/StartDuty/', {
+    .then((location) => {
+      attemptedLocation = location
+      return http.post('/StartDuty/', {
         sdut_id: userStore.sdut_id,
         latitude: location.lat,
-        longitude: location.longt
+        longitude: location.longt,
+        accuracy: location.accuracy
       })
-    )
+    })
     .then((res) => {
       if (res.data == '签到失败') {
         errorAlert('签到失败')
@@ -86,22 +265,11 @@ function startDuty() {
       }
 
       const data = typeof res.data === 'string' ? JSON.parse(res.data) : res.data
-      is_duty.value = true
+      applyCheckIn(data)
       successAlert('签到成功')
-      userStore.$patch({
-        is_login: true,
-        duty_start_time: data.start_time,
-        duty_state: data.duty_state
-      })
-      nowDuty.start_time = data.start_time
-      nowDuty.duty_state = data.duty_state
-
-      nowDuty.timer = setInterval(() => {
-        nowDuty.pass_time = getTime(nowDuty.start_time)
-      }, 1000)
     })
     .catch((error) => {
-      console.log(error)
+      offerPhotoFallback(error, 'check_in', attemptedLocation)
       errorAlert(error?.isLocation ? error.message : '签到失败')
     })
     .finally(releaseWaiting)
@@ -123,12 +291,13 @@ function toSecond(time) {
   }
 }
 
-function toSignOutState(lat, longt) {
+function toSignOutState(lat, longt, accuracy) {
   return http
     .post('/FinishDuty/', {
       sdut_id: userStore.sdut_id,
       latitude: lat,
-      longitude: longt
+      longitude: longt,
+      accuracy
     })
     .then((res) => {
       let data = typeof res.data === 'string' ? JSON.parse(res.data) : res.data
@@ -138,41 +307,21 @@ function toSignOutState(lat, longt) {
       }
 
       if (data.message == '签退成功') {
-        is_duty.value = false
-        clearInterval(nowDuty.timer)
-
-        // 存到 pinia 中
-        userStore.$patch({
-          duty_start_time: '',
-          duty_state: ''
-        })
-        is_duty.value = false
-        nowDuty.start_time = ''
-        nowDuty.duty_state = '已签退'
-
+        applyCheckOut()
         successAlert('签退成功')
       } else {
-        is_duty.value = false
-        clearInterval(nowDuty.timer)
-        // 存到 pinia 中
-        userStore.$patch({
-          duty_start_time: '',
-          duty_state: ''
-        })
-        is_duty.value = false
-        nowDuty.start_time = ''
-        nowDuty.duty_state = '已签退'
         errorAlert(data.message)
       }
-      console.log(res)
     })
     .catch(function (error) {
-      console.log(error)
+      offerPhotoFallback(error, 'check_out', { lat, longt, accuracy })
       errorAlert('签退失败')
     })
 }
 
 function finishDuty() {
+  if (photoUploading.value) return
+  if (photoAttempt.value) return errorAlert('请先重试照片上传或取消并刷新状态')
   if (waiting_duty) {
     ElMessage('正在签退，请稍后')
     // console.log('is true')
@@ -182,11 +331,12 @@ function finishDuty() {
   const success = () => {
     ElMessage('正在签退，请稍后')
     if (waiting_duty) return
+    photoFallback.value = null
     waiting_duty = true
     getLocation()
-      .then((location) => toSignOutState(location.lat, location.longt))
+      .then((location) => toSignOutState(location.lat, location.longt, location.accuracy))
       .catch((error) => {
-        console.log(error)
+        offerPhotoFallback(error, 'check_out')
         errorAlert(error?.message || '获取位置失败，请允许浏览器获取位置')
       })
       .finally(releaseWaiting)
@@ -239,27 +389,15 @@ function getTime(start_time) {
 }
 
 function checkDuty() {
-  http
+  return http
     .post('/CheckDuty/', {
       sdut_id: userStore.sdut_id
     })
     .then((res) => {
       // console.log(res.data)
       let data = res.data
-      if (data.duty_state == '未值班') return
-
-      userStore.$patch({
-        is_login: true,
-        duty_start_time: data.start_time,
-        duty_state: data.duty_state
-      })
-      is_duty.value = true
-      nowDuty.start_time = data.start_time
-      nowDuty.duty_state = data.duty_state
-
-      nowDuty.timer = setInterval(() => {
-        nowDuty.pass_time = getTime(nowDuty.start_time)
-      }, 1000)
+      if (data.duty_state == '未值班') applyCheckOut()
+      else applyCheckIn(data)
     })
     .catch(function () {
       // console.log(error)
@@ -319,6 +457,54 @@ onUnmounted(() => {
         <!-- <div class="leave-btn my-duty-btn" @click="applyLeave">值班请假</div> -->
       </div>
     </div>
+    <section v-if="photoFallback" class="photo-fallback" aria-live="polite">
+      <p>
+        定位{{
+          photoFallback.reason === 'location_inaccurate'
+            ? '精度不足'
+            : photoFallback.reason === 'location_timeout'
+              ? '超时'
+              : '不可用'
+        }}，可选择照片{{ photoFallback.action === 'check_in' ? '签到' : '签退' }}，不会自动上传。
+      </p>
+      <p>
+        JPG/PNG，最多 10 MiB、2400 万像素，最短边 320 像素；照片保留 30 天，上传许可有效 5 分钟。
+      </p>
+      <label>
+        拍照或选择照片
+        <input
+          class="photo-input"
+          type="file"
+          accept="image/jpeg,image/png"
+          capture="environment"
+          :disabled="photoUploading || !!photoAttempt"
+          @change="selectPhoto"
+        />
+      </label>
+      <p v-if="photoFile">已选择：{{ photoFile.name }}</p>
+      <p v-if="photoAttempt && !photoUploading">
+        结果未确认：重试会使用相同照片和请求编号，不会重复记录。
+      </p>
+      <button
+        class="photo-submit"
+        type="button"
+        :disabled="!photoFile || photoUploading"
+        @click="submitPhoto"
+      >
+        {{
+          photoUploading
+            ? '上传中…'
+            : photoAttempt
+              ? '重试本次上传'
+              : photoFallback.action === 'check_in'
+                ? '上传照片签到'
+                : '上传照片签退'
+        }}
+      </button>
+      <button class="photo-cancel" type="button" :disabled="photoUploading" @click="cancelPhoto">
+        取消并刷新状态
+      </button>
+    </section>
     <el-divider />
     <!-- <router-view name="Exhibition"></router-view> -->
     <exhibitDutyInfo> </exhibitDutyInfo>
@@ -338,6 +524,23 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.photo-fallback {
+  margin: 16px;
+  padding: 16px;
+  border: 1px solid #dcdfe6;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+.photo-fallback p {
+  margin: 8px 0;
+}
+
+.photo-fallback button {
+  margin: 8px 12px 0 0;
+  padding: 8px 12px;
+}
+
 .start-duty {
   width: 100%;
   display: flex;
